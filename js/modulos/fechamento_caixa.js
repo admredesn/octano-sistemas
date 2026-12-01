@@ -2230,6 +2230,63 @@ async function fcTitExcluirGrupo(idsCsv) {
   await fcLancExcluir(false, String(idsCsv).split(',').filter(Boolean).map(id => 'titulo:' + id));
 }
 
+// PAGAMENTO TIRADO DO CAIXA (v197) — 01/12/2026, Ronan (Florestal 1251, cupom 7986: dinheiro 50 + Pix CNPJ 50, o Pix só caiu
+// no banco no dia seguinte): "Ao invés de mudar o valor para zero, exclua o pix do caixa". O ✖ do cupom exclui o cupom INTEIRO;
+// para tirar só UM pagamento o registro é o do lápis (valor 0 no pagamento pag_idx) com a marca `pag_excluido`: o pagamento
+// sai da lista e do painel do balão e fica em "✖ Pagamentos tirados deste caixa", com o ↩. As somas já contavam 0,00.
+function _fcPagFora(pags, i, ajV) {
+  if (!ajV || !ajV.pag_excluido || Number(ajV.valor) !== 0) return false;
+  const n = Array.isArray(pags) ? pags.length : 0;
+  return i === (ajV.pag_idx != null ? Number(ajV.pag_idx) : (n === 1 ? 0 : -1));
+}
+// ✖ na linha de um cupom com MAIS DE UM pagamento: tira só aquele pagamento (o resto do cupom continua no caixa)
+async function fcPagExcluir(vendaId, iPag) {
+  if (!podeOuAvisa('fcaixa.lanc_excluir')) return;
+  if (_fcTravado()) return;
+  const k = 'venda:' + vendaId;
+  window._fcConf = window._fcConf || {};
+  const cur = window._fcConf[k] = window._fcConf[k] || {};
+  const aj = Object.assign({}, cur.ajuste || {});
+  if (aj.valor != null && aj.pag_idx != null && Number(aj.pag_idx) !== Number(iPag)) {   // o registro guarda UM pagamento alterado por cupom
+    alert('Este cupom já tem OUTRO pagamento alterado no ✎. Desfaça aquela alteração antes de tirar este.'); return;
+  }
+  const b = (window._fcLancBase || {})[k] || {};
+  if (!confirm('Tirar do caixa SÓ este pagamento' + (b.forma_nome ? ' (' + b.forma_nome + ' ' + fcMoney(b.valor) + ')' : '') + '?\n'
+    + 'O resto do cupom continua no caixa. A venda e o documento fiscal não mudam, e dá para devolver no ↩.')) return;
+  const novo = Object.assign(aj, { valor: 0, pag_idx: Number(iPag), pag_excluido: true });
+  const u = await sb.from('oct_fc_lancamentos').upsert({
+    empresa_id: window._fcEmpresaId, turno_id: window._fcTurnoAtual,
+    ref_tipo: 'venda', ref_id: String(vendaId), conferido: !!cur.conferido, ajuste: novo,
+  }, { onConflict: 'empresa_id,turno_id,ref_tipo,ref_id' });
+  if (u && u.error) { alert('Erro ao tirar o pagamento: ' + u.error.message); return; }
+  cur.ajuste = novo;
+  window._fcSel.clear();
+  _fcToast('✔ Pagamento tirado do caixa — o resto do cupom continua');
+  await _fcRecarregarNode();
+}
+// ↩ devolve o pagamento tirado: sai a marca e o valor zerado (e a observação da retirada)
+async function fcPagVoltar(vendaId) {
+  if (!podeOuAvisa('fcaixa.lanc_excluir')) return;
+  if (_fcTravado()) return;
+  const k = 'venda:' + vendaId;
+  window._fcConf = window._fcConf || {};
+  const cur = window._fcConf[k] = window._fcConf[k] || {};
+  const aj = Object.assign({}, cur.ajuste || {});
+  if (!aj.pag_excluido) { await _fcRecarregarNode(); return; }
+  delete aj.pag_excluido; delete aj.valor; delete aj.pag_idx; delete aj.obs;
+  const vazio = !Object.keys(aj).length && !cur.conferido;
+  const q = vazio
+    ? await sb.from('oct_fc_lancamentos').delete().eq('empresa_id', window._fcEmpresaId).eq('turno_id', window._fcTurnoAtual).eq('ref_tipo', 'venda').eq('ref_id', String(vendaId))
+    : await sb.from('oct_fc_lancamentos').upsert({
+        empresa_id: window._fcEmpresaId, turno_id: window._fcTurnoAtual,
+        ref_tipo: 'venda', ref_id: String(vendaId), conferido: !!cur.conferido, ajuste: aj,
+      }, { onConflict: 'empresa_id,turno_id,ref_tipo,ref_id' });
+  if (q && q.error) { alert('Não consegui devolver o pagamento: ' + q.error.message); return; }
+  if (vazio) delete window._fcConf[k]; else cur.ajuste = aj;
+  _fcToast('✔ Pagamento voltou a contar neste caixa');
+  await _fcRecarregarNode();
+}
+
 async function fcLancExcluir(marcados, alvosDiretos) {
   if (!podeOuAvisa('fcaixa.lanc_excluir')) return;
   if (_fcTravado()) return;
@@ -3470,6 +3527,7 @@ async function fcNodeDetalhe(tipo) {
     const _subst = (a, g) => !!(a && a.excluido && a.extrato_lote && (g === 'cartao' || g === 'pix'));
     const vs = (rV.data || []).filter(v => String(v.status || '').toLowerCase() !== 'cancelada')
       .filter(v => { const a = ((window._fcConf || {})['venda:' + v.id] || {}).ajuste; return !(a && a.excluido && !a.extrato_lote); });
+    const _pagFora = [];   // v197: pagamentos tirados do caixa (fora da lista e do painel; seção própria embaixo)
     vs.forEach(v => (v.pagamentos || []).forEach((p, iPag) => {
       const ajV = ((window._fcConf || {})['venda:' + v.id] || {}).ajuste;
       const gAj = (ajV && ajV.forma_nome) ? _fcGrupoNome(ajV.forma_nome, p.forma)
@@ -3482,6 +3540,7 @@ async function fcNodeDetalhe(tipo) {
       // valor que vale no caixa: o editado pelo ✎ (22/10/2026), senão o do cupom
       const vPag = _fcPagValor(v.pagamentos, p, iPag, ajV);
       const vEditado = Math.abs(vPag - Number(p.valor || 0)) > 0.004;
+      if (_fcPagFora(v.pagamentos, iPag, ajV)) { _pagFora.push({ v, p, rot: _fcRotPag(p, ajV), obs: String(ajV.obs || '') }); return; }
       // rótulo NORMALIZADO ("Pix", nunca "PIX"): mesma régua da fila, senão o
       // Σ de totais divide a mesma forma em duas linhas (visto 19/08)
       const nomeBase = (ajV && ajV.forma_nome) || p.nome || _fcFormaNome(p.forma);
@@ -3521,6 +3580,11 @@ async function fcNodeDetalhe(tipo) {
           <td class="fc-td">${fcEsc(v.cliente_nome || _fcNomeCurto(v.vendedor || v.operador)) || '—'}</td>
           <td class="fc-td">${fcEsc(rotF) || '—'}</td>
           <td class="fc-td fc-r"${vEditado ? ` title="editado no fechamento — no cupom: R$ ${fcMoney(p.valor)}"` : ''}>${vEditado ? `<span style="color:#667;text-decoration:line-through;font-size:0.72rem">${fcMoney(p.valor)}</span> <b style="color:#f0b45c">${fcMoney(vPag)}</b>` : fcMoney(p.valor)}</td>`, `fcCupomResumo('${v.id}')`)] });
+      if ((v.pagamentos || []).length > 1) {   // v197: o ✖ da linha tira SÓ este pagamento (antes levava o cupom inteiro, com o dinheiro)
+        const eU = entradas[entradas.length - 1];
+        eU.rows[0] = eU.rows[0].replace(`fcLancExcluirRef('venda','${v.id}')`, `fcPagExcluir('${v.id}',${iPag})`)
+          .replace('title="Excluir lançamento"', 'title="Tirar do caixa só este pagamento (o resto do cupom continua)"');
+      }
     }));
 
     // 2) fila de transmissão (agrupada por marca — recebimento unificado)
@@ -3587,7 +3651,7 @@ async function fcNodeDetalhe(tipo) {
     const _fcManDep = m => !!m.deposito && (m.secao === 'dinheiro' || m.secao === 'sangria');   // sangria à mão depositada
     const mans = (d0.manuais || []).filter(m => _fcManDep(m) ? tipo === 'deposito'
       : (m.secao === tipo || grupos.includes(m.secao)
-        || (['cartao', 'pix', 'cheque', 'frota'].includes(_gRec(m)) && grupos.includes(_gRec(m)))));
+        || (['cartao', 'pix', 'pix_cnpj', 'cheque', 'frota'].includes(_gRec(m)) && grupos.includes(_gRec(m)))));   // + pix_cnpj (v197)
     // frota lançada à mão: forma Crédito/Débito com a OPERADORA na bandeira → o rótulo é a operadora (igual ao cupom)
     const _rotMan = m => (m.secao === 'frota' || _gRec(m) === 'frota') ? _fcRotFrota(m.bandeira) : _fcRotForma(m.forma_nome, '', m.bandeira);
     mans.filter(m => fBand({ forma_nome: m.forma_nome, forma: '', bandeira: m.bandeira || '' }, _rotMan(m) || 'Manual')).forEach(m => {
@@ -3731,6 +3795,24 @@ async function fcNodeDetalhe(tipo) {
             `<tr><td class="fc-td" colspan="7"><b>Total</b></td><td class="fc-td fc-r" colspan="2"><b>${fcMoney(totalLista)}</b></td></tr>`)
       : '<p style="padding:6px 8px;color:#777">Nenhum lançamento nesta forma neste caixa.</p>');
 
+    // PAGAMENTOS TIRADOS DO CAIXA (v197): fora da lista e das somas; ficam à vista, com o ↩ para devolver
+    if (_pagFora.length) {
+      const totPF = _pagFora.reduce((sm, x) => sm + Number(x.p.valor || 0), 0);
+      secoes.push(stit(`✖ Pagamentos tirados deste caixa (${_pagFora.length}) — não somam aqui; a venda e o cupom não mudam`));
+      secoes.push(tab(['', 'Data/Hora', 'Descrição', '', '', 'Vendedor/Cliente', 'Forma', 'Valor', ''],
+        _pagFora.map(x => {
+          const idV = fcEsc(String(x.v.id));
+          return `<tr data-fcpagfora="${idV}" style="opacity:.8"><td class="fc-td"></td>
+          <td class="fc-td" style="white-space:nowrap">${_fcDataHora(x.v.data_venda)}</td>
+          <td class="fc-td"><b style="color:#7ab8f0">C</b> cupom ${fcEsc(String(x.v.numero ?? ''))}${x.obs ? ` <span style="color:#f59e0b;font-size:0.72rem" title="${fcEsc(x.obs)}">${fcEsc(x.obs.length > 60 ? x.obs.slice(0, 60) + '…' : x.obs)}</span>` : ''}</td>
+          <td class="fc-td">—</td><td class="fc-td fc-r">—</td>
+          <td class="fc-td">${fcEsc(x.v.cliente_nome || _fcNomeCurto(x.v.vendedor || x.v.operador)) || '—'}</td>
+          <td class="fc-td">${fcEsc(x.rot) || '—'}</td>
+          <td class="fc-td fc-r" style="text-decoration:line-through;color:#8aa">${fcMoney(x.p.valor)}</td>
+          <td class="fc-td" style="width:84px;white-space:nowrap"><button class="fc-btn mini" title="Devolver: o pagamento volta a somar neste caixa" onclick="event.stopPropagation();fcPagVoltar('${idV}')">↩</button></td></tr>`;
+        }),
+        `<tr><td class="fc-td" colspan="7"><b>Fora do caixa</b></td><td class="fc-td fc-r" colspan="2"><b>${fcMoney(totPF)}</b></td></tr>`));
+    }
     // TÍTULOS TIRADOS DESTE RECEBIDO (16/11/2026): fora da lista e das somas; ficam à vista, com o ↩ para devolver
     const _titsForaCx = (d0.titulos_fora_lst || []).filter(f => grupos.includes(f.g));
     if (_titsForaCx.length) {
@@ -3788,7 +3870,7 @@ async function fcNodeDetalhe(tipo) {
         if (_subst(ajV, gAj || _fcGrupoForma(p.forma))) return;
         const pertence = gAj ? gruposNode0.includes(gAj)
           : (cfg.formas || []).includes(String(p.forma || '').padStart(2, '0'));
-        if (pertence) soma1(_fcRotPag(p, ajV), _fcPagValor(v.pagamentos, p, iPag, ajV));
+        if (pertence && !_fcPagFora(v.pagamentos, iPag, ajV)) soma1(_fcRotPag(p, ajV), _fcPagValor(v.pagamentos, p, iPag, ajV));   // v197: tirado não conta
       }));
       mans.forEach(m => soma1(_rotMan(m) || 'Manual', Number(m.valor || 0)));
       _titsNo.forEach(f => {   // títulos na forma (06/11/2026): TODOS = linha da tela; líquido (10/11/2026)
