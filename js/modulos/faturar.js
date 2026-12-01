@@ -4330,6 +4330,33 @@ function _fatDiretosAplicar() {
 // maquininha/Pix volta a ficar sem par. O Livro financeiro tira sozinho o lançamento (oct_fin_sincronizar).
 // TRAVAS: caixa do turno já conferido no F.Caixa, boleto pago no banco, recebimento conciliado com o extrato.
 // A exclusão vem PRIMEIRO; se a volta do título falhar, os recebimentos são reinseridos.
+// TRAVA DA CONCILIAÇÃO PELO PAGAMENTO (v78) — 01/12/2026, Ronan (Florestal, duas notas do mesmo cliente quitadas num Pix só
+// de 161,92): "precisa então ter um único pix tanto no caixa como na conciliação bancária". Os recebimentos gravados na
+// MESMA operação (mesmo instante, cliente, forma, data, conta, caixa e origem) são UM pagamento e têm UMA linha no livro, no
+// id do primeiro (oct_fin_sincronizar). Para a trava: devolve, por recebimento, os ids de todos os do pagamento dele.
+function _fatRecPagChave(x) {
+  if (!x || x.boleto_id || x.pix_cobranca_id || x.cartao_cobranca_id || !x.criado_em) return null;
+  return [x.criado_em, x.cliente_id || String(x.cliente_nome || "").trim(), x.forma || "", String(x.data_recebimento || "").slice(0, 10),
+    x.conta_id != null ? Number(x.conta_id) : 0, x.turno_id || "", x.origem || ""].join("|");
+}
+async function _fatRecPagamentos(receb) {
+  const mapa = {};
+  (receb || []).forEach(r => { mapa[String(r.id)] = [String(r.id)]; });
+  try {
+    const inst = [...new Set((receb || []).filter(r => _fatRecPagChave(r)).map(r => r.criado_em))];
+    if (!inst.length) return mapa;
+    const q = await sb.from("oct_recebimentos_titulo")
+      .select("id,empresa_id,criado_em,cliente_id,cliente_nome,forma,data_recebimento,conta_id,turno_id,origem,boleto_id,pix_cobranca_id,cartao_cobranca_id")
+      .in("criado_em", inst);
+    const todos = q.error ? [] : (q.data || []);
+    (receb || []).forEach(r => {
+      const k = _fatRecPagChave(r); if (!k) return;
+      const g = todos.filter(x => x.empresa_id === r.empresa_id && _fatRecPagChave(x) === k).map(x => String(x.id));
+      if (g.length > 1) mapa[String(r.id)] = g;
+    });
+  } catch (e) { /* sem a consulta: cada recebimento por si, como antes */ }
+  return mapa;
+}
 async function _fatDirExcDados(id) {
   const n = await sb.from("oct_pdv_notas_prazo").select("*").eq("id", id).maybeSingle();
   if (n.error || !n.data) return { erro: "Título não encontrado. Atualize a tela." };
@@ -4340,9 +4367,11 @@ async function _fatDirExcDados(id) {
   let turnos = [];
   if (receb.length) {
     try {
+      const pags = await _fatRecPagamentos(receb);   // v78: a conciliação é do pagamento
       const q = await sb.from("oct_fin_lancamentos").select("origem_id")
-        .eq("origem", "receb_titulo").eq("conciliado", true).in("origem_id", receb.map(x => String(x.id)));
-      (q.data || []).forEach(l => conciliados.add(String(l.origem_id)));
+        .eq("origem", "receb_titulo").eq("conciliado", true).in("origem_id", [...new Set([].concat(...Object.values(pags)))]);
+      const concL = new Set((q.data || []).map(l => String(l.origem_id)));
+      receb.forEach(x => { if ((pags[String(x.id)] || []).some(i => concL.has(i))) conciliados.add(String(x.id)); });
     } catch (e) { /* sem livro financeiro */ }
     const tids = [...new Set(receb.map(x => x.turno_id).filter(Boolean))];
     if (tids.length) {
@@ -4823,15 +4852,17 @@ async function _fatExcluirDados(id) {
   } catch (e) { /* sem tabela de boletos */ }
   try {
     const r = await sb.from("oct_recebimentos_titulo")
-      .select("id,valor,juros,desconto,forma,data_recebimento,autor,boleto_id,recebimento_id,origem")
+      .select("id,valor,juros,desconto,forma,data_recebimento,autor,boleto_id,recebimento_id,origem,empresa_id,criado_em,cliente_id,cliente_nome,conta_id,turno_id,pix_cobranca_id,cartao_cobranca_id")
       .eq("fatura_id", id).order("data_recebimento");
     receb = r.data || [];
   } catch (e) { /* sem tabela de recebimentos */ }
   if (receb.length) {
     try {
+      const pags = await _fatRecPagamentos(receb);   // v78: a conciliação é do pagamento
       const r = await sb.from("oct_fin_lancamentos").select("origem_id")
-        .eq("origem", "receb_titulo").eq("conciliado", true).in("origem_id", receb.map(x => String(x.id)));
-      (r.data || []).forEach(l => conciliados.add(String(l.origem_id)));
+        .eq("origem", "receb_titulo").eq("conciliado", true).in("origem_id", [...new Set([].concat(...Object.values(pags)))]);
+      const concL = new Set((r.data || []).map(l => String(l.origem_id)));
+      receb.forEach(x => { if ((pags[String(x.id)] || []).some(i => concL.has(i))) conciliados.add(String(x.id)); });
     } catch (e) { /* sem livro financeiro */ }
   }
   if (f.status === "aberta") {

@@ -688,6 +688,11 @@ async function fcCarregarDados() {
       (t.np_itens = t.np_itens || []).push(n);
     }
   });
+  // TÍTULOS RECEBIDOS JUNTOS (v196) — 01/12/2026, Ronan (Florestal 1245, Pix CNPJ: duas notas do BRUNO DE SOUZA, 107,95 +
+  // 53,97, quitadas num Pix só): "caiu um único pix de 161,92, precisa então ter um único pix tanto no caixa como na
+  // conciliação bancária". Recebimentos gravados na MESMA operação são UM pagamento: x._pag = id do primeiro, x._pagIds =
+  // todos. A consulta do instante é à parte (só com 2+ títulos que podem ser do mesmo pagamento); se falhar, um por linha.
+  await _fcTitMarcarPagamentos((tRes && tRes.data) || []);
   // TÍTULOS RECEBIDOS (baixa de a-prazo antigo) — por turno_id
   ((tRes && tRes.data) || []).forEach(x => {
     const t = porTurno[x.turno_id]; if (!t) return;
@@ -2220,6 +2225,11 @@ async function fcLancExcluirGrupo(idsCsv) {
   await fcLancExcluir(false, String(idsCsv).split(',').filter(Boolean).map(id => 'fila:' + id));
 }
 
+// ✖ do pagamento de VÁRIAS NOTAS — TÍTULOS RECEBIDOS JUNTOS (v196): tira do recebido todas as notas dele, numa pergunta só
+async function fcTitExcluirGrupo(idsCsv) {
+  await fcLancExcluir(false, String(idsCsv).split(',').filter(Boolean).map(id => 'titulo:' + id));
+}
+
 async function fcLancExcluir(marcados, alvosDiretos) {
   if (!podeOuAvisa('fcaixa.lanc_excluir')) return;
   if (_fcTravado()) return;
@@ -3617,7 +3627,45 @@ async function fcNodeDetalhe(tipo) {
     };
     // ✎ no crédito (haver) gerado (06/11/2026, Ronan: "não estou corrigindo esse lançamento, tem que dar a opção de editar"):
     // abre o mesmo formulário do balão Haver crédito (forma, data, conta, valor, obs.) e volta para ESTE balão.
+    // TÍTULOS RECEBIDOS JUNTOS (v196): as notas do mesmo pagamento (x._pag) viram UMA linha, com a soma e as notas dentro
+    const _titPag = {};
+    _titsNo.forEach(f => { const p = f.x && f.x._pag; if (p != null && !f.haver) (_titPag[p] = _titPag[p] || []).push(f); });
+    Object.values(_titPag).forEach(g => g.sort((a, b) => Number(a.x.id) - Number(b.x.id)));
+    const _titJunto = f => { const g = (f.x && f.x._pag != null && !f.haver) ? _titPag[f.x._pag] : null; return g && g.length > 1 ? g : null; };
+    const _titVal = f => Number(f.dinheiro != null ? f.dinheiro : f.valor || 0);
     _titsNo.filter(f => fBand({ forma_nome: String((f.x && f.x.forma) || ''), forma: '', bandeira: '' }, _rotTit(f))).forEach(f => {
+      const gPag = _titJunto(f);
+      if (gPag) {
+        if (gPag[0] !== f) return;                      // o pagamento entra uma vez, na primeira nota
+        const cab = gPag[0].x, vG = Math.round(gPag.reduce((s, m) => s + _titVal(m), 0) * 100) / 100;
+        const kG = 'tit-' + cab.id, idsG = gPag.map(m => String(m.x.id));
+        const rotG = f.g === 'frota' ? _rotTit(f) : _fcRotForma(String(cab.forma || ''), '', '');
+        const avisoG = (_temExtrato && (f.g === 'cartao' || f.g === 'pix'))
+          ? ` <span style="color:#f59e0b;font-size:0.72rem" title="O caixa foi trocado pelo extrato da maquininha e nenhuma transação do extrato casa com este pagamento.">⚠ sem transação no extrato</span>` : '';
+        const hdrG = _fcRow('titulo', String(cab.id), `<td class="fc-td" style="white-space:nowrap">${_dataTit(gPag[0])}</td>
+          <td class="fc-td">📄 <b>Títulos recebidos juntos</b> <button class="fc-btn mini" onclick="event.stopPropagation();fcGrpToggle('${fcEsc(kG)}',this)" title="Um pagamento só quitou estas notas. Clique para ver cada uma">▸ ${gPag.length} notas</button>${avisoG}</td>
+          <td class="fc-td">—</td><td class="fc-td fc-r">—</td>
+          <td class="fc-td">${fcEsc(cab.cliente_nome || cab.pessoa_nome || '') || '—'}</td>
+          <td class="fc-td">${fcEsc(rotG) || '—'}</td>
+          <td class="fc-td fc-r"><b>${fcMoney(vG)}</b></td>`, null,
+          `<button class="fc-btn mini" title="Alterar o pagamento: a forma, a conta do Pix e a data valem para as ${gPag.length} notas (juros/desconto são por nota)" onclick="event.stopPropagation();fcTitEditarAbrir('${fcEsc(String(cab.id))}')">✎</button><button class="fc-btn mini" title="Tirar este pagamento do recebido: as ${gPag.length} notas saem daqui, o valor vira falta do caixa e as notas/faturas continuam baixadas" style="color:#f08080" onclick="event.stopPropagation();fcTitExcluirGrupo('${fcEsc(idsG.join(','))}')">✖</button>`);
+        const detG = gPag.map(m => {
+          const xm = m.x || {};
+          const infM = (Number(xm.juros || 0) || Number(xm.desconto || 0))
+            ? ' <span style="color:#8aa;font-size:0.72rem">(título ' + fcMoney(xm.valor) + (Number(xm.juros || 0) ? ' + juros ' + fcMoney(xm.juros) : '') + (Number(xm.desconto || 0) ? ' − desconto ' + fcMoney(xm.desconto) : '') + ')</span>' : '';
+          return `<tr data-fcgrp="${fcEsc(kG)}" data-fctit="${fcEsc(String(xm.id))}" style="display:none;background:#0d1420;color:#9aa">
+            <td class="fc-td"></td>
+            <td class="fc-td" style="font-size:0.78rem">${_dataTit(m)}</td>
+            <td class="fc-td" style="font-size:0.78rem">↳ Título recebido${infM}</td>
+            <td class="fc-td" style="font-size:0.78rem">—</td><td class="fc-td fc-r" style="font-size:0.78rem">—</td>
+            <td class="fc-td" style="font-size:0.78rem">${fcEsc(xm.cliente_nome || xm.pessoa_nome || '') || '—'}</td>
+            <td class="fc-td" style="font-size:0.78rem">${fcEsc(rotG) || '—'}</td>
+            <td class="fc-td fc-r" style="font-size:0.78rem">${fcMoney(_titVal(m))}</td>
+            <td class="fc-td" style="width:84px;white-space:nowrap">${xm.id ? `<button class="fc-btn mini" title="Alterar esta nota (juros/desconto); a forma, a conta e a data valem para o pagamento inteiro" onclick="event.stopPropagation();fcTitEditarAbrir('${fcEsc(String(xm.id))}')">✎</button><button class="fc-btn mini" title="Tirar deste recebido só esta nota: o valor dela vira falta do caixa e a nota/fatura continua baixada" style="color:#f08080" onclick="event.stopPropagation();fcLancExcluirRef('titulo','${fcEsc(String(xm.id))}')">✖</button>` : ''}</td></tr>`;
+        });
+        entradas.push({ val: vG, hora: String(cab.data_recebimento || '9999'), oficial: 1, rows: [hdrG].concat(detG) });
+        return;
+      }
       const x = f.x || {};
       const quem = x.cliente_nome || x.pessoa_nome || '';
       const btnH = (f.haver && x.id)
@@ -3743,7 +3791,11 @@ async function fcNodeDetalhe(tipo) {
         if (pertence) soma1(_fcRotPag(p, ajV), _fcPagValor(v.pagamentos, p, iPag, ajV));
       }));
       mans.forEach(m => soma1(_rotMan(m) || 'Manual', Number(m.valor || 0)));
-      _titsNo.forEach(f => soma1(_rotTit(f), Number(f.dinheiro != null ? f.dinheiro : f.valor || 0)));   // títulos na forma (06/11/2026): TODOS = linha da tela; líquido (10/11/2026)
+      _titsNo.forEach(f => {   // títulos na forma (06/11/2026): TODOS = linha da tela; líquido (10/11/2026)
+        const gP = _titJunto(f);   // pagamento de várias notas conta uma vez, com a soma (v196)
+        if (gP && gP[0] !== f) return;
+        soma1(_rotTit(f), gP ? Math.round(gP.reduce((s, m) => s + _titVal(m), 0) * 100) / 100 : _titVal(f));
+      });
       const chavesT = Object.keys(totais).sort((a, b) => totais[b].v - totais[a].v);
       if (chavesT.length) {
         const totalGeral = chavesT.reduce((s, k) => s + totais[k].v, 0);
@@ -4546,6 +4598,45 @@ async function fcTitBaixar() {
 // banco, recebimento conciliado com o extrato, nota que já entrou numa fatura depois do recebimento.
 // A exclusão vem PRIMEIRO; se a volta do título/fatura falhar, o recebimento é reinserido.
 function _fcTitLiq(r) { return Math.round((Number(r.valor || 0) + Number(r.juros || 0) - Number(r.desconto || 0)) * 100) / 100; }
+// TÍTULOS RECEBIDOS JUNTOS (v196): a chave do PAGAMENTO — a mesma régua do livro (oct_fin_sincronizar). Recebimento
+// automático (boleto, cobrança Pix/cartão do app) nunca agrupa; sem o instante da gravação (criado_em) não há chave.
+function _fcTitPagChave(x) {
+  if (!x || x.boleto_id || x.pix_cobranca_id || x.cartao_cobranca_id || !x.criado_em) return null;
+  return [x.criado_em, x.cliente_id || String(x.cliente_nome || '').trim(), x.forma || '', String(x.data_recebimento || '').slice(0, 10),
+    x.conta_id != null ? Number(x.conta_id) : 0, x.turno_id || '', x.origem || ''].join('|');
+}
+async function _fcTitMarcarPagamentos(lst) {
+  // candidatos: 2+ títulos do mesmo caixa, forma, data e origem. O cliente (pelo cadastro: o nome pode estar escrito de dois
+  // jeitos) e o instante vêm da consulta abaixo
+  const pre = {};
+  (lst || []).forEach(x => {
+    if (!x || x.boleto_id) return;
+    const k = [x.turno_id, x.forma || '', x.data_recebimento, x.origem || ''].join('|');
+    (pre[k] = pre[k] || []).push(x);
+  });
+  const cands = [].concat(...Object.values(pre).filter(g => g.length > 1));
+  if (!cands.length) return;
+  try {
+    const porId = {};
+    for (let i = 0; i < cands.length; i += 100) {
+      const { data, error } = await sb.from('oct_recebimentos_titulo').select('id,criado_em,cliente_id,conta_id,pix_cobranca_id,cartao_cobranca_id')
+        .in('id', cands.slice(i, i + 100).map(x => x.id));
+      if (error) return;
+      (data || []).forEach(r => { porId[String(r.id)] = r; });
+    }
+    const grupos = {};
+    cands.forEach(x => {
+      const r = porId[String(x.id)]; if (!r) return;
+      const k = _fcTitPagChave(Object.assign({}, x, r));
+      if (k) (grupos[k] = grupos[k] || []).push(x);
+    });
+    Object.values(grupos).forEach(g => {
+      if (g.length < 2) return;
+      const ids = g.map(x => x.id).sort((a, b) => Number(a) - Number(b));
+      g.forEach(x => { x._pag = ids[0]; x._pagIds = ids; });
+    });
+  } catch (e) { /* sem a consulta: um título por linha, como antes */ }
+}
 async function _fcTitExcDados(id) {
   const r = await sb.from('oct_recebimentos_titulo').select('*').eq('id', id).maybeSingle();
   if (r.error || !r.data) return { erro: 'Recebimento não encontrado (pode já ter sido excluído). Atualize a tela.' };
@@ -4559,9 +4650,19 @@ async function _fcTitExcDados(id) {
     const q = await sb.from('oct_faturas').select('*').eq('id', rec.fatura_id).maybeSingle();
     fat = q.data || null;
   }
+  // TÍTULOS RECEBIDOS JUNTOS (v196): as outras notas do MESMO pagamento (gravadas na mesma operação). No livro o pagamento
+  // é uma linha só, no id da primeira — a conciliação vale para todas.
+  let irmaos = [];
   try {
-    const q = await sb.from('oct_fin_lancamentos').select('origem_id')
-      .eq('origem', 'receb_titulo').eq('conciliado', true).eq('origem_id', String(rec.id));
+    const kP = _fcTitPagChave(rec);
+    if (kP) {
+      const q = await sb.from('oct_recebimentos_titulo').select('*').eq('empresa_id', rec.empresa_id).eq('criado_em', rec.criado_em).neq('id', rec.id);
+      irmaos = (q.error ? [] : (q.data || [])).filter(x => _fcTitPagChave(x) === kP);
+    }
+  } catch (e) { irmaos = []; }
+  try {
+    const qL = sb.from('oct_fin_lancamentos').select('origem_id').eq('origem', 'receb_titulo').eq('conciliado', true);
+    const q = await (irmaos.length ? qL.in('origem_id', [rec].concat(irmaos).map(x => String(x.id))) : qL.eq('origem_id', String(rec.id)));
     conciliado = (q.data || []).length > 0;
   } catch (e) { conciliado = false; }
   // BAIXA EM DOBRO (23/11/2026): os OUTROS recebimentos da mesma nota/fatura, que continuam depois deste sair
@@ -4587,7 +4688,7 @@ async function _fcTitExcDados(id) {
            || cands.filter(c => Number(c.valor || 0) >= quanto - 0.005).sort((a, b) => Number(a.valor) - Number(b.valor))[0] || null;
     } catch (e) { caixa = null; }
   }
-  return { rec, nota, fat, caixa, conciliado, resta, restaLst };
+  return { rec, nota, fat, caixa, conciliado, resta, restaLst, irmaos };
 }
 // BAIXA EM DOBRO (23/11/2026) — Ronan, AC caixa 858 de 13/11, nota 271680 de R$ 51,02: "Essa nota está duplicada, já foi
 // baixada dentro do caixa mas permanece em aberto no faturar". O PDV tinha gravado a mesma baixa duas vezes; excluir uma
@@ -4783,6 +4884,7 @@ async function fcTitEditarAbrir(id) {
       ${campo('Valor do título (baixa)', '<b>' + fcMoney(r.valor) + '</b> <span style="color:#667;font-size:0.72rem">não muda aqui — baixa errada: 🗑 e receber de novo</span>')}
       ${campo('Origem', fcEsc(r.origem || '—') + (r.autor ? ' · ' + fcEsc(r.autor) : ''))}
       ${r.recebimento_id ? campo('Maquininha', '<span style="color:#f0b45c">ligado a uma transação da maquininha — a forma é a da transação</span>') : ''}
+      ${(d.irmaos || []).length ? campo('Pagamento', '<span style="color:#7ea8d8">recebido junto com mais ' + d.irmaos.length + ' nota(s): <b>' + fcMoney(_fcTitLiq(r) + d.irmaos.reduce((s, x) => s + _fcTitLiq(x), 0)) + '</b> no total. A forma, a conta e a data mudam em todas; juros e desconto são só desta nota</span>') : ''}
       ${((((window._fcConf || {})['titulo:' + r.id]) || {}).ajuste || {}).excluido ? campo('Neste caixa', '<span style="color:#f59e0b">fora do recebido (✖) — trocando a forma, o título volta a contar na forma nova</span>') : ''}
     </div>
     <label style="display:block;color:#9aa;font-size:0.75rem">Forma de pagamento${formaTravada ? ' (travada pela maquininha)' : ''}</label>
@@ -4859,20 +4961,28 @@ async function fcTitEditarOk(id) {
   const u = await sb.from('oct_recebimentos_titulo').update({ forma, data_recebimento: dataRec, juros, desconto, conta_id: contaId }).eq('id', r.id).select('id');
   if (u.error || !(u.data || []).length) return erro('Não consegui alterar o recebimento' + (u.error ? ': ' + u.error.message : ' (sem permissão)') + '. Nada foi alterado.');
   const avisos = [];
+  // TÍTULOS RECEBIDOS JUNTOS (v196): forma, conta e data são do PAGAMENTO — as outras notas dele acompanham
+  const irm = d.irmaos || [];
+  const somaIrm = Math.round(irm.reduce((s, x) => s + _fcTitLiq(x), 0) * 100) / 100;
+  const mudouPag = para.forma !== de.forma || para.data !== de.data || para.conta_id !== de.conta_id;
+  if (irm.length && mudouPag) {
+    const ui = await sb.from('oct_recebimentos_titulo').update({ forma, data_recebimento: dataRec, conta_id: contaId }).in('id', irm.map(x => x.id)).select('id');
+    if (ui.error || (ui.data || []).length !== irm.length) avisos.push('as outras ' + irm.length + ' nota(s) do mesmo pagamento NÃO acompanharam a alteração — altere uma a uma');
+  }
   // 2) dinheiro do PDV: a receita do caixa do turno acompanha a forma e o valor
   if (r.origem === 'pdv' && r.turno_id) {
     const eraDin = gAntes === 'dinheiro', ficaDin = g === 'dinheiro';
     try {
       if (eraDin && !ficaDin) {
         if (d.caixa) {
-          const novo = Math.round((Number(d.caixa.valor || 0) - liqAntes) * 100) / 100;
+          const novo = Math.round((Number(d.caixa.valor || 0) - liqAntes - somaIrm) * 100) / 100;   // v196: sai o pagamento inteiro
           const c = novo > 0.005 ? await sb.from('oct_pdv_caixa').update({ valor: novo }).eq('id', d.caixa.id).select('id')
                                  : await sb.from('oct_pdv_caixa').delete().eq('id', d.caixa.id).select('id');
           if (c.error || !(c.data || []).length) avisos.push('o lançamento de dinheiro do caixa NÃO foi ajustado — confira o esperado da gaveta');
         } else avisos.push('não achei o lançamento de dinheiro deste recebimento no caixa do turno — confira o esperado da gaveta');
       } else if (!eraDin && ficaDin) {
         const agora = new Date().toISOString();
-        const c = await sb.from('oct_pdv_caixa').insert({ empresa_id: window._fcEmpresaId, turno_id: r.turno_id, tipo: 'receita', forma: 'Dinheiro', valor: liqNovo,
+        const c = await sb.from('oct_pdv_caixa').insert({ empresa_id: window._fcEmpresaId, turno_id: r.turno_id, tipo: 'receita', forma: 'Dinheiro', valor: Math.round((liqNovo + somaIrm) * 100) / 100,
           descricao: 'Recebimento de título — ' + String(r.cliente_nome || '').trim(), operador: r.autor || 'retaguarda', created_at: agora, data_mov: agora }).select('id');
         if (c.error || !(c.data || []).length) avisos.push('a receita de dinheiro NÃO entrou no caixa do turno (' + (c.error ? c.error.message : 'sem permissão') + ') — lance pelo balão Receitas');
       } else if (eraDin && ficaDin && Math.abs(liqNovo - liqAntes) > 0.004) {
@@ -4915,6 +5025,31 @@ async function fcTitEditarOk(id) {
       ref_tipo: 'titulo', ref_id: String(r.id), conferido: !!cur.conferido, ajuste: cur.ajuste,
     }, { onConflict: 'empresa_id,turno_id,ref_tipo,ref_id' });
   } catch (e) { /* o registro já está certo; a trilha do overlay é o melhor esforço */ }
+  // v196: a trilha vai também para as outras notas do pagamento
+  for (const x of (mudouPag ? irm : [])) {
+    try {
+      const lx = `[${quando}] Recebimento de R$ ${_fcTitLiq(x).toFixed(2).replace('.', ',')} alterado por ${quem} junto com o pagamento (${mud.filter(t => !/^(juros|desconto) /.test(t)).join(', ')}): ${motivo}.`;
+      if (x.nota_prazo_id) {
+        const qn = await sb.from('oct_pdv_notas_prazo').select('id,observacao').eq('id', x.nota_prazo_id).maybeSingle();
+        if (qn.data) await sb.from('oct_pdv_notas_prazo').update({ observacao: (qn.data.observacao ? qn.data.observacao + ' | ' : '') + lx }).eq('id', qn.data.id);
+      } else if (x.fatura_id) {
+        const qf = await sb.from('oct_faturas').select('id,observacoes').eq('id', x.fatura_id).maybeSingle();
+        if (qf.data) await sb.from('oct_faturas').update({ observacoes: (qf.data.observacoes ? qf.data.observacoes + '\n' : '') + lx }).eq('id', qf.data.id);
+      }
+      const kx = 'titulo:' + x.id;
+      const cx = window._fcConf[kx] = window._fcConf[kx] || {};
+      const deX = { forma: String(x.forma || ''), data: String(x.data_recebimento || '').slice(0, 10), conta_id: x.conta_id != null ? Number(x.conta_id) : null };
+      cx.ajuste = Object.assign({}, cx.ajuste || {}, { editado: ((cx.ajuste || {}).editado || []).concat([{ em: new Date().toISOString(), por: quem, motivo, de: deX, para: { forma, data: dataRec, conta_id: contaId }, junto_com: String(r.id) }]) });
+      if (cx.ajuste.excluido && para.forma !== de.forma) {
+        delete cx.ajuste.excluido;
+        cx.ajuste.fora_hist = (cx.ajuste.fora_hist || []).concat([{ em: new Date().toISOString(), por: quem, acao: 'voltou', motivo: 'forma corrigida' }]);
+      }
+      await sb.from('oct_fc_lancamentos').upsert({
+        empresa_id: window._fcEmpresaId, turno_id: window._fcTurnoAtual,
+        ref_tipo: 'titulo', ref_id: String(x.id), conferido: !!cx.conferido, ajuste: cx.ajuste,
+      }, { onConflict: 'empresa_id,turno_id,ref_tipo,ref_id' });
+    } catch (e) { /* trilha é o melhor esforço */ }
+  }
   // 4) livro: a linha 'receb_titulo' é refeita pela sincronização (conta, data, valor líquido)
   try {
     const desde = dataRec < de.data ? dataRec : de.data;
