@@ -2730,13 +2730,31 @@ function _fcObsValor(t) { const r = (window._fcObsRasc || {})[t && t.id]; return
 // "Ver tudo" abre inteiro e a escolha vale para os outros caixas (o redesenho dos 30 s não fecha).
 window._fcObsIaAberta = window._fcObsIaAberta != null ? window._fcObsIaAberta
   : (() => { try { return localStorage.getItem('fc_obs_ia_aberta') === '1'; } catch (e) { return false; } })();
+// ITENS EXCLUÍDOS EM DESTAQUE (v193) — 01/12/2026, Ronan: "preciso que observações que foram excluidas dos caixas fiquem em
+// destaque, talvez com fonte vermelha". Na apuração, a frase que diz que um lançamento saiu do caixa traz RETIRADO / RETIRADA
+// / EXCLUÍDO / EXCLUÍDA em MAIÚSCULAS. Essa frase e a anterior da mesma linha (a que descreve o item) saem em vermelho; o
+// resto da linha fica como está. Minúsculas ("nada retirado", "fica como excluído") e negação ("NADA FOI RETIRADO") não
+// contam. O texto não muda, só ganha a cor. Devolve HTML já escapado.
+const _FC_OBS_EXC = /(^|[^A-Za-zÀ-ÿ])(RETIRAD[OA]S?|EXCLU[IÍ]D[OA]S?)(?![A-Za-zÀ-ÿ])/;
+const _FC_OBS_EXC_NAO = /(^|[^A-Za-zÀ-ÿ])(N[ÃA]O|NADA|NENHUMA?)\s+(FOI\s+|FORAM\s+)?(RETIRAD|EXCLU[IÍ]D)/;
+function _fcObsIaMarcar(txt) {
+  return String(txt == null ? '' : txt).split('\n').map(linha => {
+    if (!_FC_OBS_EXC.test(linha)) return fcEsc(linha);
+    // as frases da linha, cada uma com o espaço que vem depois dela (juntando de novo dá a linha igual)
+    const partes = []; let ini = 0, m; const re = /[.!?][)"”]?\s+(?=[A-ZÀ-Ú"“(])/g;
+    while ((m = re.exec(linha))) { const fim = m.index + m[0].length; partes.push(linha.slice(ini, fim)); ini = fim; }
+    partes.push(linha.slice(ini));
+    const sai = partes.map(p => _FC_OBS_EXC.test(p) && !_FC_OBS_EXC_NAO.test(p));
+    return partes.map((p, i) => (sai[i] || sai[i + 1]) ? '<span class="fc-obsia-exc">' + fcEsc(p) + '</span>' : fcEsc(p)).join('');
+  }).join('\n');
+}
 function _fcObsIaHtml(t) {
   const txt = String((t && t.observacao_ia) || '').trim();
   if (!txt) return '<div class="fc-obscab fc-obsia-cab"><span>🤖 Apuração do Claude (IA):</span></div><div class="fc-obsia-vazia">Sem apuração neste caixa.</div>';
   const ab = !!window._fcObsIaAberta;
   return '<div class="fc-obscab fc-obsia-cab"><span>🤖 Apuração do Claude (IA):</span>'
     + '<button class="fc-btn mini" id="fc-obs-ia-btn" onclick="fcObsIaAlternar()">' + (ab ? '▴ Recolher' : '▾ Ver tudo') + '</button></div>'
-    + '<div id="fc-obs-ia" class="fc-obsia' + (ab ? ' aberta' : '') + '">' + fcEsc(txt) + '</div>';
+    + '<div id="fc-obs-ia" class="fc-obsia' + (ab ? ' aberta' : '') + '">' + _fcObsIaMarcar(txt) + '</div>';
 }
 function fcObsIaAlternar() {
   window._fcObsIaAberta = !window._fcObsIaAberta;
@@ -6072,6 +6090,8 @@ function _fcEstilo() {
   .fc-obsia{white-space:pre-wrap;word-break:break-word;max-height:76px;overflow:auto;border:1px solid #2a4a6a;border-radius:6px;font-size:11px;line-height:1.45;padding:6px;box-sizing:border-box;background:#0b1420;color:#cfe0f2;margin-bottom:10px}
   .fc-obsia.aberta{max-height:none;overflow:visible}
   .fc-obsia-vazia{font-size:11px;color:#667;margin-bottom:10px}
+  /* ITENS EXCLUÍDOS EM DESTAQUE (v193) */
+  .fc-obsia-exc{color:#ff6b6b;font-weight:700}
   .fc-btn2{display:block;width:100%;text-align:left;margin-top:7px;background:#1b2130;border:1px solid #2f3446;border-radius:6px;padding:8px 11px;font-size:11px;color:#c7d0dc;cursor:pointer}
   .fc-btn2:hover:not(:disabled){background:#242c3e;color:#fff}.fc-btn2:disabled{color:#5a6472;cursor:default}
   .fc-adgrid{display:grid;grid-template-columns:auto 1fr auto 1fr;gap:6px;align-items:center;margin-top:12px}
