@@ -307,7 +307,7 @@ async function moduloNfeCupons() {
   st.eid = (typeof empresaAtiva === "function") ? empresaAtiva() : null;
   if (!st.eid) { conteudo.innerHTML = '<p style="color:#f44;padding:20px">Escolha o posto primeiro.</p>'; return; }
   if (typeof pode === "function" && !pode("nfe_saida.ver")) { conteudo.innerHTML = '<p style="color:#f87171;padding:20px">Sem permissão para NF-e de saída.</p>'; return; }
-  if (st.eidTela !== st.eid) { st.vendas = null; st.sel = new Set(); st.formas = new Set(); st.prods = new Set(); st.eidTela = st.eid; }
+  if (st.eidTela !== st.eid) { st.vendas = null; st.sel = new Set(); st.selV = new Map(); st.formas = new Set(); st.prods = new Set(); st.eidTela = st.eid; }
   const { data: emp } = await sb.from("oct_empresas").select("*").eq("id", st.eid).single();
   st.emp = emp || {};
   st.cfg = (typeof _fatNfeConfig === "function") ? await _fatNfeConfig(st.eid) : { ambiente: "homologacao", serie: 1, ultimo: 0 };
@@ -368,6 +368,19 @@ async function moduloNfeCupons() {
       .ncup-multi-acoes{display:flex;gap:6px;margin-bottom:6px;flex-wrap:wrap}
       .ncup-multi-acoes button{padding:4px 9px;border-radius:6px;border:1px solid #2a2d3e;background:#1a1d2e;color:#aaa;font-size:0.76rem;cursor:pointer}
       .ncup-multi-acoes button:hover{color:#e0e0e0;border-color:#2a4a6a}
+      .ncup-selbox{margin:14px 8px 0;padding-top:12px;border-top:1px solid #2a2d3e}
+      .ncup-selbox-tit{display:flex;justify-content:space-between;align-items:baseline;gap:6px;padding:0 6px 8px;color:#e0e0e0;font-size:0.82rem;font-weight:600}
+      .ncup-selbox-tot{color:#4ade80;font-variant-numeric:tabular-nums}
+      .ncup-sellista{max-height:55vh;overflow:auto}
+      .ncup-selit{display:flex;gap:6px;align-items:flex-start;padding:6px;border-radius:6px;font-size:0.78rem;color:#ddd}
+      .ncup-selit:hover{background:#1a1d2e}
+      .ncup-selit .ncup-selsub{color:#778;font-size:0.72rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      .ncup-selval{margin-left:auto;font-variant-numeric:tabular-nums;white-space:nowrap}
+      .ncup-selx{background:none;border:none;color:#778;cursor:pointer;font-size:0.85rem;padding:0 2px;line-height:1.2}
+      .ncup-selx:hover,.ncup-selx:focus-visible{color:#f87171;outline:none}
+      .ncup-selvazio{color:#667;font-size:0.76rem;padding:0 6px;line-height:1.45}
+      .ncup-sellimpar{display:block;width:calc(100% - 12px);margin:8px 6px 0;padding:6px;border-radius:6px;border:1px solid #2a2d3e;background:#1a1d2e;color:#aaa;font-size:0.76rem;cursor:pointer}
+      .ncup-sellimpar:hover{color:#f87171;border-color:#5a2a2a}
     </style>
     <div class="ns-janela">
       <div class="ns-titulo">
@@ -379,6 +392,7 @@ async function moduloNfeCupons() {
           <div class="ns-aba" onclick="navegarPara('nfe')"><span class="ns-aba-ico">📥</span><span>Nota fiscal de entrada</span></div>
           <div class="ns-aba" onclick="navegarPara('nfe_saida')"><span class="ns-aba-ico">📤</span><span>Nota fiscal de saída</span></div>
           <div class="ns-aba ativo"><span class="ns-aba-ico">🧾</span><span>Cupom → NF-e</span></div>
+          <div id="ncup-selbox" class="ncup-selbox"></div>
         </div>
         <div class="ns-painel">
           <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:10px">
@@ -429,6 +443,7 @@ async function moduloNfeCupons() {
     el.addEventListener("input", () => { clearTimeout(st.valT); st.valT = setTimeout(ncupFiltrar, 200); });
     el.addEventListener("keydown", _ncupBuscaTecla);
   });
+  _ncupResumo();
   if (st.vendas) { _ncupMontarFiltros(); ncupFiltrar(); }
   else if (st.cliSel || st.cli) ncupBuscar();
 }
@@ -500,7 +515,7 @@ async function ncupBuscar() {
   const dias = (new Date(st.ate) - new Date(st.de)) / 86400000;
   if (!st.cli && dias > 62) { lista.innerHTML = '<p style="color:#f59e0b;padding:16px">Sem cliente, busque no máximo 2 meses por vez.</p>'; return; }
   lista.innerHTML = '<p style="color:#888;padding:16px">Buscando os cupons…</p>';
-  st.sel = new Set();
+  _ncupSelecionados();   // v20: a seleção FICA — guarda os cupons marcados desta lista antes de trocar por outra busca
   try {
     const cs = st.cliSel;
     const doc = _ncupDig(cs ? cs.documento : st.cli), soDigitos = !cs && !!st.cli && /^[\d.\-\/\s]+$/.test(st.cli);
@@ -765,9 +780,7 @@ function ncupFiltrar() {
   const el = document.getElementById("ncup-lista");
   if (!el || !st.vendas) return;
   const vs = _ncupVisiveis();
-  // o que saiu do filtro sai da seleção (a busca por valor / nº não tira: marca-se um, procura-se o próximo)
-  const ids = new Set(_ncupVisiveis(true).filter(v => !_ncupNfeDo(v)).map(v => v.id));
-  Array.from(st.sel).forEach(id => { if (!ids.has(id)) st.sel.delete(id); });
+  // v20 (01/12/2026): filtro e busca não tiram da seleção — o que está marcado fica na caixa "Selecionados" (à esquerda)
   const fx = _ncupFaixa(st.valor), fn = _ncupNumeros(st.num);
   const inpV = document.getElementById("ncup-valor"), inpN = document.getElementById("ncup-num");
   if (inpV) inpV.style.borderColor = fx && fx.erro ? "#f87171" : "";
@@ -838,7 +851,7 @@ function ncupMarcar(id, ev) {
   if (st.sel.has(id)) st.sel.delete(id); else st.sel.add(id);
   // só a linha muda: redesenhar a lista inteira a cada clique ficava lento com milhares de cupons e voltava a rolagem ao topo
   const tr = Array.from(document.querySelectorAll("#ncup-lista tr[data-id]")).find(t => t.dataset.id === String(id));
-  if (!tr) { ncupFiltrar(); return; }
+  if (!tr) { _ncupResumo(); return; }
   const m = st.sel.has(id);
   tr.classList.toggle("ncup-marcado", m);
   const cb = tr.querySelector("input[type=checkbox]");
@@ -852,12 +865,18 @@ function ncupMarcarTodos(marcar) {
   _ncupVisiveis().filter(v => !_ncupNfeDo(v)).forEach(v => { if (marcar) st.sel.add(v.id); else st.sel.delete(v.id); });
   ncupFiltrar();
 }
+// v20: st.selV guarda o cupom marcado (id -> cupom) — a seleção não depende mais da lista carregada
 function _ncupSelecionados() {
   const st = window._ncup;
-  return (st.vendas || []).filter(v => st.sel.has(v.id));
+  if (!st.selV) st.selV = new Map();
+  (st.vendas || []).forEach(v => { if (st.sel.has(v.id) && !st.selV.has(v.id)) st.selV.set(v.id, v); });
+  Array.from(st.selV.keys()).forEach(id => { if (!st.sel.has(id)) st.selV.delete(id); });
+  Array.from(st.sel).forEach(id => { if (!st.selV.has(id)) st.sel.delete(id); });
+  return Array.from(st.selV.values()).sort((a, b) => String(b.data_venda || "").localeCompare(String(a.data_venda || "")));
 }
 function _ncupResumo() {
   const sel = _ncupSelecionados();
+  _ncupSelBox(sel);
   const r = document.getElementById("ncup-resumo"), b = document.getElementById("ncup-gerar");
   if (!r || !b) return;
   if (!sel.length) { r.textContent = "Nenhum cupom escolhido."; b.disabled = true; return; }
@@ -869,9 +888,44 @@ function _ncupResumo() {
   const anon = sel.filter(_ncupSemIdent).length;
   if (anon) aviso += ` <span style="color:#aaa">· ${anon} sem identificação (a placa de cada um é pedida na emissão)</span>`;
   const vis = new Set(_ncupVisiveis().map(v => v.id)), fora = sel.filter(v => !vis.has(v.id)).length;
-  if (fora) aviso += ` <span style="color:#93c5fd">· ${fora} marcado(s) fora da lista (busca por produto / valor / nº)</span>`;
+  if (fora) aviso += ` <span style="color:#93c5fd">· ${fora} marcado(s) de outra busca ou filtro (em Selecionados, à esquerda)</span>`;
   r.innerHTML = `<b style="color:#e0e0e0">${sel.length}</b> cupom(ns) escolhido(s) · <b style="color:#4ade80">R$ ${_ncupMoney(tot)}</b>${aviso}`;
   b.disabled = docs.length > 1 || sel.length > _NCUP_MAX_REFS;
+}
+
+// SELECIONADOS (v20, 01/12/2026, Ronan: "seleciono todos que estão em nome do cliente, ai depois preciso pesquisar 1 que
+// esta como consumidor final mas que pertence ao cliente, o sistema desfaz a seleção ... uma caixinha do lado que mostra
+// as seleções feitas"): a seleção fica ao buscar de novo e ao filtrar; a caixa mostra tudo o que está marcado, de qualquer
+// busca, com ✕ para tirar um e "Limpar seleção". Trocar de posto e emitir a NF-e limpam.
+function _ncupSelBox(sel) {
+  const box = document.getElementById("ncup-selbox");
+  if (!box) return;
+  if (!sel.length) {
+    box.innerHTML = `<div class="ncup-selbox-tit"><span>Selecionados</span></div>
+      <div class="ncup-selvazio">Os cupons que você marcar ficam aqui, mesmo buscando outro cliente ou outro nº de cupom.</div>`;
+    return;
+  }
+  const tot = sel.reduce((s, v) => s + Number(v.valor_total || 0), 0);
+  box.innerHTML = `
+    <div class="ncup-selbox-tit"><span>Selecionados · ${sel.length}</span><span class="ncup-selbox-tot">R$ ${_ncupMoney(tot)}</span></div>
+    <div class="ncup-sellista">${sel.map(v => `
+      <div class="ncup-selit">
+        <div style="min-width:0;flex:1">
+          <div style="display:flex;gap:6px"><b>${_ncupEsc(v.numero)}</b><span class="ncup-selval">${_ncupMoney(v.valor_total)}</span></div>
+          <div class="ncup-selsub" title="${_ncupEsc(v.cliente_nome || "sem identificação")}">${_ncupEsc(_ncupHora(v.data_venda).replace(/\/\d{2},/, ""))} · ${_ncupEsc(v.cliente_nome || "sem identificação")}</div>
+        </div>
+        <button type="button" class="ncup-selx" title="Tirar o cupom ${_ncupEsc(v.numero)} da seleção" onclick="ncupDesmarcar('${v.id}')">✕</button>
+      </div>`).join("")}</div>
+    <button type="button" class="ncup-sellimpar" onclick="ncupLimparSel()">Limpar seleção</button>`;
+}
+function ncupDesmarcar(id) {
+  if (window._ncup.sel.has(id)) ncupMarcar(id);   // tira (e acerta a linha, se o cupom está na lista de agora)
+}
+function ncupLimparSel() {
+  const st = window._ncup, n = st.sel.size;
+  if (!n || !confirm(`Tirar ${n === 1 ? "o cupom" : `os ${n} cupons`} da seleção?`)) return;
+  st.sel = new Set(); st.selV = new Map();
+  if (st.vendas) ncupFiltrar(); else _ncupResumo();
 }
 
 // ---------- destinatário + conferência ----------
@@ -1759,7 +1813,7 @@ async function _ncupEmitir() {
       const ch = _ncupDig(v.nfce_chave);
       (st.links[ch] = st.links[ch] || []).push({ cupom_chave: ch, nfe_chave: r.chave, nfe_numero: nota.numero, nfe_serie: cfg.serie, ambiente: cfg.ambiente, origem: "retaguarda" });
     });
-    st.sel = new Set();
+    st.sel = new Set(); st.selV = new Map();
     ncupFiltrar();
     const caixa = document.querySelector("#ncup-modal .ncup-caixa > div:last-child");
     if (caixa) caixa.innerHTML = `
