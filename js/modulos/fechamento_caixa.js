@@ -4953,10 +4953,11 @@ async function fcTitExcluirOk(id) {
   if (r.recebimento_id && !(segue && segue.mesmoPagamento)) {
     try { await sb.from('oct_recebimentos').update({ conciliado: false }).eq('id', r.recebimento_id); } catch (e) { /* o painel do caixa mostra assim mesmo */ }
   }
-  fcModalFechar();
+  if (msg) { msg.style.color = '#7ee2a0'; msg.textContent = '✔ Recebimento excluído. Atualizando o caixa e voltando para a lista, aguarde…'; }   // v199: a janela fica até a lista voltar
   _fcToast('✔ Recebimento ' + (segue ? 'em dobro ' : '') + 'excluído — ' + (d.fat ? 'a fatura ' + (d.fat.numero || '') : 'a nota ' + ((d.nota || {}).numero_nfe || '')) + (segue ? ' ' + segue.estado : ' voltou para em aberto'));
   if (avisos.length) alert('Recebimento excluído, mas: ' + avisos.join('; ') + '.');
   await fcRecarregar('titulos');
+  if (document.getElementById('fctx-ok')) fcModalFechar();   // v199: a recarga falhou e não trocou a janela
 }
 
 // ---------- ALTERAR RECEBIMENTO DE TÍTULO (10/11/2026) ----------
@@ -5190,10 +5191,16 @@ async function fcTitEditarOk(id) {
     const desde = dataRec < de.data ? dataRec : de.data;
     await sb.rpc('oct_fin_sincronizar', { p_empresa: window._fcEmpresaId, p_desde: desde });
   } catch (e) { avisos.push('o livro financeiro será refeito pela sincronização automática (a cada 20 min)'); }
-  fcModalFechar();
+  // VOLTA PARA O BALÃO DEPOIS DE SALVAR (v199) — 01/12/2026, Ronan (✎ no título do Cartão Frota do Florestal 1246): "Quando clico
+  // em salvar alteração ele fecha aba de cartão frota ao invés de voltar para pagina anterior". A janela era fechada ANTES de
+  // recarregar, e a recarga refaz o período inteiro da tela (31 caixas = 176 consultas, ~17 s): a tela ficava no caixa, sem
+  // janela nenhuma, até o balão reabrir. Agora o formulário fica aberto avisando que está atualizando e a recarga o troca pelo
+  // balão de onde a pessoa veio (como nos outros lápis). Se a recarga falhar, a janela fecha (não fica presa).
   _fcToast('✔ Recebimento alterado — ' + forma + ' · ' + fcMoney(liqNovo));
+  if (msg) { msg.style.color = '#7ee2a0'; msg.textContent = '✔ Alteração salva. Atualizando o caixa e voltando para a lista, aguarde…'; }
   if (avisos.length) alert('Recebimento alterado, mas: ' + avisos.join('; ') + '.');
   await fcRecarregar(window._fcNodeAtual || 'titulos');
+  if (document.getElementById('fcte-ok')) fcModalFechar();
 }
 
 // CUPONS (15/08 — pedido Ronan): TODAS as vendas do turno — fila de transmissão
