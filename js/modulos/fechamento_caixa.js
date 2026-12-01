@@ -3411,17 +3411,25 @@ async function fcNodeDetalhe(tipo) {
   const stit = txt => `<div style="padding:10px 4px 4px;color:#f97316;font-weight:700;font-size:0.82rem">${txt}</div>`;
 
   // filtros SEPARADOS de forma e bandeira (19/08 — pedido Ronan) + ordenação
+  // FILTRO DO PAINEL EM TODO BALÃO (v195) — 01/12/2026, Ronan (Cartão Frota do Florestal 1246): "Quando clico na operadora o
+  // sistema não filtra para recebimentos apenas daquela operadora". O clique no painel lateral gravava o filtro, mas só o
+  // Cartão + Pix (filtroBandeira) o lia, e a lista comparava forma + bandeira — o painel soma a frota pela OPERADORA e o
+  // título por "forma · título". Agora vale em todo balão com painel, cada linha é comparada pelo MESMO rótulo que o painel
+  // soma (lista filtrada = linhas e valor da linha clicada) e o filtro é do balão e do caixa em que foi escolhido: abrir outro
+  // balão ou outro caixa começa sem filtro (antes, o "TicketLog" clicado na frota esvaziava o Cartão + Pix).
+  const _filtroDe = tipo + '|' + turnoId;
+  if (window._fcNodeFiltroDe !== _filtroDe) { window._fcNodeForma = ''; window._fcNodeBand = ''; window._fcNodeFiltroDe = _filtroDe; }
   const selForma = (cfg.filtroBandeira && window._fcNodeForma) || '';
-  const selBand = (cfg.filtroBandeira && window._fcNodeBand) || '';
+  const selBand = window._fcNodeBand || '';
   const ordem = window._fcNodeOrd || 'valor_desc';
   const _rotParte = (x) => {
     const rot = _fcRotForma(x.forma_nome, x.forma, x.bandeira) || '';
     const i = rot.indexOf(' ');
     return { forma: i > 0 ? rot.slice(0, i) : rot, band: i > 0 ? rot.slice(i + 1) : '' };
   };
-  const fBand = (x) => {
+  const fBand = (x, rotPainel) => {
     const p = _rotParte(x);
-    const rot = p.forma + (p.band ? ' ' + p.band : '');
+    const rot = rotPainel != null ? rotPainel : p.forma + (p.band ? ' ' + p.band : '');   // v195: o rótulo que o painel soma
     if (selForma && p.forma !== selForma) return false;
     if (selBand && rot !== selBand) return false;   // rótulo completo: "Débito Mastercard", "Pix"
     return true;
@@ -3467,7 +3475,7 @@ async function fcNodeDetalhe(tipo) {
       // rótulo NORMALIZADO ("Pix", nunca "PIX"): mesma régua da fila, senão o
       // Σ de totais divide a mesma forma em duas linhas (visto 19/08)
       const nomeBase = (ajV && ajV.forma_nome) || p.nome || _fcFormaNome(p.forma);
-      if (!fBand({ forma_nome: nomeBase, forma: p.forma, bandeira: p.bandeira || '' })) return;
+      if (!fBand({ forma_nome: nomeBase, forma: p.forma, bandeira: p.bandeira || '' }, _fcRotPag(p, ajV))) return;
       const rotF = _fcRotPag(p, ajV);
       const fr = gAj === 'frota' && p.frota && typeof p.frota === 'object' ? p.frota : null;
       const frotaAut = fr && fr.autorizacao && String(fr.autorizacao).trim() !== '0' ? String(fr.autorizacao).trim() : '';
@@ -3509,7 +3517,7 @@ async function fcNodeDetalhe(tipo) {
     // caixa espelhado do TecnoX: o recebimento vem do TecnoX e a fila do PDV do Octano (que rodava junto) NÃO soma na tela —
     // listar aqui fazia o balão passar da tela (06/11/2026, AC caixa 829: 12.897,64 × 9.987,39)
     const _filaConta = f => !d0.espelho_tecnox && grupos.includes(_fcGrupoNome(f.forma_nome, f.forma));
-    const fsFila = (d0.fila_itens || []).filter(_filaConta).filter(fBand);
+    const fsFila = (d0.fila_itens || []).filter(_filaConta).filter(f => fBand(f));
     const porMarca = {}; const ordemG = [];
     fsFila.forEach(f => {
       const k = (f.marca && String(f.marca)) || 'solo:' + f.id;
@@ -3572,7 +3580,7 @@ async function fcNodeDetalhe(tipo) {
         || (['cartao', 'pix', 'cheque', 'frota'].includes(_gRec(m)) && grupos.includes(_gRec(m)))));
     // frota lançada à mão: forma Crédito/Débito com a OPERADORA na bandeira → o rótulo é a operadora (igual ao cupom)
     const _rotMan = m => (m.secao === 'frota' || _gRec(m) === 'frota') ? _fcRotFrota(m.bandeira) : _fcRotForma(m.forma_nome, '', m.bandeira);
-    mans.filter(m => fBand({ forma_nome: m.forma_nome, forma: '', bandeira: m.bandeira || '' })).forEach(m => {
+    mans.filter(m => fBand({ forma_nome: m.forma_nome, forma: '', bandeira: m.bandeira || '' }, _rotMan(m) || 'Manual')).forEach(m => {
       window._fcLancBase['manual:' + m.id] = { rotulo: 'Manual — ' + (m.descricao || m.forma_nome || ''), valor: m.valor, forma_nome: m.forma_nome, bandeira: m.bandeira, secao: m.secao };
       entradas.push({ val: Number(m.valor || 0), hora: m.recebido_em || '9999', oficial: 1, rows: [
         _fcRow('manual', m.id, `<td class="fc-td" style="white-space:nowrap">${m.recebido_em ? _fcDataHoraLocal(m.recebido_em) : '—'}</td>
@@ -3609,7 +3617,7 @@ async function fcNodeDetalhe(tipo) {
     };
     // ✎ no crédito (haver) gerado (06/11/2026, Ronan: "não estou corrigindo esse lançamento, tem que dar a opção de editar"):
     // abre o mesmo formulário do balão Haver crédito (forma, data, conta, valor, obs.) e volta para ESTE balão.
-    _titsNo.filter(f => fBand({ forma_nome: String((f.x && f.x.forma) || ''), forma: '', bandeira: '' })).forEach(f => {
+    _titsNo.filter(f => fBand({ forma_nome: String((f.x && f.x.forma) || ''), forma: '', bandeira: '' }, _rotTit(f))).forEach(f => {
       const x = f.x || {};
       const quem = x.cliente_nome || x.pessoa_nome || '';
       const btnH = (f.haver && x.id)
@@ -3645,6 +3653,7 @@ async function fcNodeDetalhe(tipo) {
     // sem ela o balão ficava vazio embora o resumo somasse o valor.
     if (tipo === 'prazo') {
       (d0.np_itens || []).forEach(n => {
+        if (selBand) return;   // v195: a nota espelhada não soma em linha nenhuma do painel
         const vN = Number(n.valor_original != null ? n.valor_original : n.valor || 0);
         if (!(vN > 0)) return;
         const cli = fcEsc(n.cliente_nome) || 'cliente não identificado';
@@ -3743,7 +3752,7 @@ async function fcNodeDetalhe(tipo) {
         // ATALHO (19/08): clicar numa forma FILTRA a lista por ela; TODOS limpa.
         window.__fcLadoTotais = `<div style="font-weight:700;color:#f97316;font-size:0.8rem;margin-bottom:6px;text-align:center">${tipo === 'frota' ? 'Totais por operadora' : 'Totais por Forma pagto'}</div>
           <table class="fc-grid" style="width:100%"><thead><tr><th>${tipo === 'frota' ? 'Operadora' : 'Forma'}</th><th style="text-align:right">Valor</th></tr></thead><tbody>
-          ${chavesT.map(k => `<tr onclick="window._fcNodeForma='';window._fcNodeBand='${fcEsc(k)}';fcNodeDetalhe('${tipo}')"
+          ${chavesT.map(k => `<tr data-fcrot="${fcEsc(k)}" onclick="window._fcNodeForma='';window._fcNodeBand=this.getAttribute('data-fcrot');fcNodeDetalhe('${tipo}')"
               style="cursor:pointer${selBand === k ? ';background:#26324a' : ''}" title="Filtrar a lista por ${fcEsc(k)}">
             <td class="fc-td" style="font-size:0.78rem">${selBand === k ? '▶ ' : ''}${fcEsc(k)} <span style="color:#667;font-size:0.68rem">(${totais[k].n})</span></td>
             <td class="fc-td fc-r" style="font-size:0.78rem">${fcMoney(totais[k].v)}</td></tr>`).join('')}
@@ -3751,7 +3760,7 @@ async function fcNodeDetalhe(tipo) {
             <td class="fc-td"><b>TODOS</b> <span style="color:#667;font-size:0.68rem">(${nGeral})</span></td>
             <td class="fc-td fc-r"><b style="color:#7ee2a0">${fcMoney(totalGeral)}</b></td></tr>
           </tbody></table>
-          <p style="color:#556;font-size:0.66rem;margin-top:6px;text-align:center">clique numa forma pra filtrar a lista</p>`;
+          <p style="color:#556;font-size:0.66rem;margin-top:6px;text-align:center">clique numa ${tipo === 'frota' ? 'operadora' : 'forma'} pra filtrar a lista</p>`;
       } else { window.__fcLadoTotais = ''; }
     }
   }
