@@ -1925,33 +1925,71 @@ async function fcLancIncluir() {
       .or('tipo.is.null,tipo.neq.afericao').order('data_abast');
     const usados = [];
     (d0.fila_itens || []).forEach(f => usados.push({ v: Number(f.valor || 0), h: f.ocorrido_em }));
-    (d0.manuais || []).forEach(m => usados.push({ v: Number(m.valor || 0), h: null }));
+    // v198: só o lançamento manual de RECEBIMENTO de venda cobre abastecimento (nota a prazo, cartão, Pix, frota, cheque). A linha
+    // do extrato ('ext-') é o pagamento de um cupom, e despesa/depósito/receita/sangria não são venda: não consomem
+    (d0.manuais || []).filter(m => String(m.id || '').indexOf('ext-') !== 0 && ['prazo', 'cartao', 'pix', 'pix_cnpj', 'frota', 'cheque'].includes(m.secao))
+      .forEach(m => usados.push({ v: Number(m.valor || 0), h: null }));
     // CUPONS também cobrem abastecimento (19/08 — pedido Ronan): cupom ativo
     // consome; cupom EXCLUÍDO pelo ✖ deixa de consumir → o abastecimento volta
     // pra esta lista e dá pra amarrar um lançamento novo no lugar.
+    // CUPOM TIRADO COMO OPÇÃO DA NOTA A PRAZO (v198) — 01/12/2026, Ronan (Florestal 1242, cupom 6871: Pix CNPJ de 161,36
+    // excluído; 2 óleos + gasolina): "Se eu exclui um pix nesse caixa de 161,36, então ele não deveria aparecer como opção para
+    // lançar como nota a prazo?". A lista era só da BOMBA (aparecia a gasolina, 49,38). Agora os cupons com pagamento TIRADO
+    // deste caixa (✖ no cupom, ou um pagamento tirado) vêm primeiro, com o valor tirado; e a bomba casa pelo ID do
+    // abastecimento que o cupom traz (exato, com desconto/acréscimo ou não) antes do valor + hora de sempre.
     const { data: vsCup } = await sb.from('oct_pdv_vendas')
-      .select('id,data_venda,itens,status').eq('turno_id', window._fcTurnoAtual);
+      .select('id,numero,data_venda,itens,status,pagamentos,cliente_nome,valor_total').eq('turno_id', window._fcTurnoAtual);
+    const idsCupom = new Set();    // abastecimentos que algum cupom traz pelo id
+    const tirados = [];            // cupons (ou pagamentos) tirados deste caixa, ainda sem nota a prazo lançada no lugar
+    const relancados = new Set(Object.values(window._fcConf || {}).filter(c => c && c.ajuste && c.ajuste.venda_ref && !c.ajuste.excluido).map(c => String(c.ajuste.venda_ref)));
     (vsCup || []).forEach(v => {
       if (String(v.status || '').toLowerCase() === 'cancelada') return;
       const aX = ((window._fcConf || {})['venda:' + v.id] || {}).ajuste;
-      if (aX && aX.excluido) return;
+      let pags = v.pagamentos; if (typeof pags === 'string') { try { pags = JSON.parse(pags); } catch (e) { pags = []; } }
+      pags = Array.isArray(pags) ? pags : [];
+      const foraInteiro = !!(aX && aX.excluido && !aX.extrato_lote);
+      const iFora = foraInteiro ? -1 : pags.findIndex((p, i) => _fcPagFora(pags, i, aX));
+      if ((foraInteiro || iFora >= 0) && !relancados.has(String(v.id))) {
+        const valT = foraInteiro ? (pags.length ? pags.reduce((sm, p) => sm + Number(p.valor || 0), 0) : Number(v.valor_total || 0)) : Number(pags[iFora].valor || 0);
+        if (valT > 0.004) tirados.push({ v, valor: Math.round(valT * 100) / 100, obs: String((aX && aX.obs) || ''),
+          forma: foraInteiro ? [...new Set(pags.map(p => _fcRotPag(p, null)))].join(' + ') : _fcRotPag(pags[iFora], null) });
+      }
       (Array.isArray(v.itens) ? v.itens : []).filter(it => !_fcItemLoja(it)).forEach(it => {
-        const val = Math.round((Number(it.qtd || 0) * Number(it.unit || 0)) * 100) / 100;
+        const abId = String(it.abastecimento_id || (it.dados || {}).id || '');
+        if (abId && abId.indexOf('prod-') !== 0) { idsCupom.add(abId); return; }   // pelo id: exato (inclusive o do cupom tirado, que é opção acima)
+        if (foraInteiro) return;   // (19/08) cupom excluído SEM o id do abastecimento: deixa de consumir, o abastecimento volta para a lista
+        const tot = Number(it.total);
+        const qu = Math.round((Number(it.qtd || 0) * Number(it.unit || 0)) * 100) / 100;
+        const val = tot > 0.004 ? Math.round(tot * 100) / 100 : qu;
         // data_venda é UTC real → converte p/ naive local, mesma régua da pista
-        if (val > 0) usados.push({ v: val, h: _naive(_fcTsUtc(v.data_venda)) });
+        if (val > 0) usados.push({ v: val, v2: qu, h: _naive(_fcTsUtc(v.data_venda)) });
       });
     });
     const consumidos = new Set();
     const livres = (pista || []).filter(a => {
+      if (idsCupom.has(String(a.id))) return false;
       const va = Number(a.valor_total || 0);
       const ta = new Date(String(a.data_abast).slice(0, 19)).getTime();
-      const i = usados.findIndex((u, idx) => !consumidos.has(idx) && Math.abs(u.v - va) < 0.005 &&
+      const i = usados.findIndex((u, idx) => !consumidos.has(idx) && (Math.abs(u.v - va) < 0.005 || (u.v2 > 0 && Math.abs(u.v2 - va) < 0.005)) &&
         (!u.h || Math.abs(new Date(String(u.h).slice(0, 19)).getTime() - ta) < 2 * 3600e3));
       if (i >= 0) { consumidos.add(i); return false; }
       return true;
     });
+    const tiradosHtml = !tirados.length ? '' : `<p style="color:#f59e0b;font-size:0.75rem;margin-bottom:6px">✖ ${tirados.length} cupom(ns) com pagamento TIRADO deste caixa — selecione para lançar a prazo:</p>
+        <div style="max-height:130px;overflow:auto;border:1px solid #4a3a1a;border-radius:6px;margin-bottom:10px">
+        ${tirados.map(x => {
+          const its = (Array.isArray(x.v.itens) ? x.v.itens : []).map(it => String(it.desc || it.cod || '').trim()).filter(Boolean).join(' + ');
+          const desc = 'Cupom ' + (x.v.numero ?? '') + (its ? ' — ' + its : '') + ' (' + x.forma + ' não recebido)';
+          return `<label style="display:flex;gap:8px;padding:5px 8px;border-bottom:1px solid #1a1d2e;cursor:pointer;font-size:0.78rem"${x.obs ? ` title="${fcEsc(x.obs)}"` : ''}>
+          <input type="radio" name="fcm-abast" value="venda:${fcEsc(String(x.v.id))}" data-venda="${fcEsc(String(x.v.id))}" data-valor="${x.valor.toFixed(2)}"
+            data-desc="${fcEsc(desc)}" data-cliente="${fcEsc(String(x.v.cliente_nome || '').trim())}" onclick="fcmCupomToggle(this)">
+          <span style="width:44px;color:#889">${_fcHora(x.v.data_venda)}</span>
+          <span style="flex:1">cupom ${fcEsc(String(x.v.numero ?? ''))}${its ? ' · ' + fcEsc(its) : ''}${x.v.cliente_nome ? ' · <span style="color:#7ea8d8">' + fcEsc(x.v.cliente_nome) + '</span>' : ''} <span style="color:#889">(${fcEsc(x.forma)})</span></span>
+          <b>${fcMoney(x.valor)}</b></label>`;
+        }).join('')}
+        </div>`;
     if (livres.length) {
-      livresHtml = `<p style="color:#fbbf24;font-size:0.75rem;margin-bottom:6px">⚠ ${livres.length} abastecimento(s) da pista deste turno SEM lançamento — selecione pra amarrar:</p>
+      livresHtml = tiradosHtml + `<p style="color:#fbbf24;font-size:0.75rem;margin-bottom:6px">⚠ ${livres.length} abastecimento(s) da pista deste turno SEM lançamento — selecione pra amarrar:</p>
         <div style="max-height:160px;overflow:auto;border:1px solid #2a2d3e;border-radius:6px;margin-bottom:10px">
         ${livres.map(a => `<label style="display:flex;gap:8px;padding:5px 8px;border-bottom:1px solid #1a1d2e;cursor:pointer;font-size:0.78rem">
           <input type="radio" name="fcm-abast" value="${a.id}"
@@ -1961,7 +1999,7 @@ async function fcLancIncluir() {
           <b>${fcMoney(a.valor_total)}</b></label>`).join('')}
         </div>`;
     } else {
-      livresHtml = '<p style="color:#7ee2a0;font-size:0.75rem;margin-bottom:6px">✓ Todos os abastecimentos da pista deste turno já têm lançamento — este será um lançamento avulso.</p>';
+      livresHtml = tiradosHtml + '<p style="color:#7ee2a0;font-size:0.75rem;margin-bottom:6px">✓ Todos os abastecimentos da pista deste turno já têm lançamento' + (tirados.length ? '.' : ' — este será um lançamento avulso.') + '</p>';
     }
   } catch (e) { livresHtml = ''; }
 
@@ -2009,6 +2047,7 @@ async function fcLancIncluir() {
                   placeholder="digite o nome para procurar no cadastro"
                   oninput="_fcCliDigitou(this.value)">
            <input type="hidden" id="fcm-cliente-id" value="">
+           <input type="hidden" id="fcm-venda-ref" value="">
            <div id="fcm-cli-lista" style="max-height:170px;overflow:auto"></div>`
         : `<label style="display:block;color:#9aa;font-size:0.75rem;margin-top:8px">Forma</label>
            ${formas.length === 1
@@ -2090,7 +2129,20 @@ function _fcCliEscolher(id, el) {
 
 // rádio da pista com DESMARCAR: clicar de novo no selecionado limpa a escolha
 // (rádio puro não desmarca — reclamação do Ronan 19/08)
+// v198: opção "cupom com pagamento tirado deste caixa" — preenche valor, descrição e o nome do cliente; guarda o cupom
+function fcmCupomToggle(radio) {
+  const ligou = radio.dataset.on !== '1';
+  fcmAbastToggle(radio, radio.dataset.valor, radio.dataset.desc);
+  const ref = document.getElementById('fcm-venda-ref'); if (ref) ref.value = ligou ? (radio.dataset.venda || '') : '';
+  const cli = document.getElementById('fcm-cliente'), hid = document.getElementById('fcm-cliente-id');
+  if (!cli) return;
+  // a busca do cadastro não aceita parênteses/vírgula: procura pelo começo do nome ("JOAO CARLOS ALVES DA SILVA (IDALMO) - POSTO"
+  // acha por "JOAO CARLOS ALVES DA SILVA"); o campo fica com o nome inteiro do cupom até a pessoa escolher na lista
+  if (ligou && radio.dataset.cliente) { cli.value = radio.dataset.cliente; if (hid) hid.value = ''; _fcCliDigitou(String(radio.dataset.cliente).split(/[,()*%"']/)[0].trim() || radio.dataset.cliente); }
+  else if (!ligou) { cli.value = ''; if (hid) hid.value = ''; }
+}
 function fcmAbastToggle(radio, valor, desc) {
+  { const vr = document.getElementById('fcm-venda-ref'); if (vr) vr.value = ''; }   // v198: trocar de opção solta o cupom
   if (radio.dataset.on === '1') {
     radio.checked = false;
     radio.dataset.on = '';
@@ -2133,6 +2185,7 @@ async function _fcLancIncluirSalvar(secao) {
     ajuste.cliente_nome = cli.trim() || null;
     // id do cadastro quando veio da busca: é o que liga o título à pessoa no Faturar
     ajuste.cliente_id = (document.getElementById('fcm-cliente-id') || {}).value || null;
+    { const vRef = String((document.getElementById('fcm-venda-ref') || {}).value || ''); if (vRef) ajuste.venda_ref = vRef; }   // v198: nota a prazo no lugar de um cupom tirado do caixa
     if (!ajuste.descricao && ajuste.cliente_nome) ajuste.descricao = ajuste.cliente_nome;
     if (!ajuste.cliente_id && !confirm('Cliente fora do cadastro: a nota entra no caixa, mas NÃO vira título no Faturar.' + N2
       + 'Para ir ao Faturar, escolha o cliente na lista que aparece ao digitar o nome. Continuar sem título?')) return;
