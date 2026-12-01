@@ -5469,15 +5469,23 @@ function fcModalCombustivel(vs, soPrazo) {
   soPrazo = !!soPrazo;
   const cliDaNota = {};
   (st.notas || []).forEach(n => { if (n.numero_nfe != null) cliDaNota[String(n.numero_nfe)] = n.cliente_nome; });
-  const vale = (st.vs || []).filter(v => {
-    const a = ((window._fcConf || {})['venda:' + v.id] || {}).ajuste;
-    return !(a && a.excluido && !a.extrato_lote);
-  });
+  // VENDIDO É IMUTÁVEL (v194) — 01/12/2026, Ronan (Florestal caixa 1250: o cupom 7963, diesel S-500 R$ 5,00, ✖ excluído
+  // porque o Pix CNPJ não chegou, sumia daqui): "não pode sair de la não, la tem que ser imutável, fiel ao que realmente foi
+  // vendido, não ao que foi recebido". O ✖ e o ✎ do fechamento mexem só no RECEBIDO; aqui conta todo cupom não cancelado,
+  // e cada abastecimento uma vez só (cupom em dobro do mesmo abastecimento não dobra o litro). Só no turno ESPELHADO do
+  // TecnoX o cupom excluído segue fora: lá ele era o cupom do Octano que repetia o do TecnoX (turno 1188, 06/10).
+  const espelhado = (st.vs || []).some(v => String(v.status || '').toLowerCase() === 'tecnox');
+  const excl = v => { const a = ((window._fcConf || {})['venda:' + v.id] || {}).ajuste; return !!(a && a.excluido && !a.extrato_lote); };
+  const vale = (st.vs || []).filter(v => !(espelhado && excl(v)))
+    .sort((a, b) => (excl(a) ? 1 : 0) - (excl(b) ? 1 : 0));   // o não excluído primeiro: no par em dobro, é ele que conta
   const usados = soPrazo ? vale.filter(_fcCupomAPrazo) : vale;
-  const map = {}, porCli = {};
+  const nExcl = usados.filter(excl).length;
+  const map = {}, porCli = {}, abVisto = new Set();
   let totL = 0, totV = 0;
   usados.forEach(v => (v.itens || []).forEach(it => {
     if (_fcItemLoja(it)) return;
+    const abId = String(it.abastecimento_id || (it.dados || {}).id || '');
+    if (abId) { if (abVisto.has(abId)) return; abVisto.add(abId); }
     const k = it.desc || 'Combustível';
     const litros = Number(it.qtd || 0);
     const valor = it.total != null ? Number(it.total) : Math.round(litros * Number(it.unit || 0) * 100) / 100;
@@ -5514,7 +5522,7 @@ function fcModalCombustivel(vs, soPrazo) {
   const bt = (rot, ligado, arg) => `<button class="fc-btn mini" style="${ligado ? 'background:#f97316;border-color:#f97316;color:#111;font-weight:700' : ''}" onclick="fcModalCombustivel(null, ${arg})">${rot}</button>`;
   fcModalNav('Combustível Vendido', html, {
     topo: `<div class="fc-filtros" style="gap:5px">${bt('Todos', !soPrazo, 'false')}${bt('Só a prazo', soPrazo, 'true')}
-      <span style="color:#667;font-size:0.72rem;margin-left:8px">${soPrazo ? 'cupons pagos com nota a prazo' : 'todos os cupons do turno'} — ${usados.length} cupom(ns)</span></div>`,
+      <span style="color:#667;font-size:0.72rem;margin-left:8px">${soPrazo ? 'cupons pagos com nota a prazo' : 'todos os cupons do turno'} — ${usados.length} cupom(ns)${nExcl ? ` · <span style="color:#f0b45c" title="O ✖ do fechamento tira o recebimento, não a venda: o combustível saiu da bomba e o cupom foi emitido">${nExcl} com recebimento excluído no fechamento — a venda conta</span>` : ''}</span></div>`,
   });
 }
 function fcModalVendedor(vs) {
