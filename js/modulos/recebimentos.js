@@ -99,13 +99,21 @@ async function _rcbFonte(f, ids) {
   if (f === 'maq') {
     const [txs, recs] = await Promise.all([
       _rcbTudo((a, b) => sb.from('oct_cartao_transacoes')
-        .select('id,empresa_id,maquininha,data_venda,hora,forma,bandeira,parcelas,valor_bruto,taxa_valor,tarifa_valor,valor_liquido,data_prevista_pagamento,nsu,codigo_autorizacao')
+        .select('id,empresa_id,maquininha,data_venda,hora,forma,bandeira,parcelas,valor_bruto,taxa_valor,tarifa_valor,valor_liquido,data_prevista_pagamento,nsu,codigo_autorizacao,codigo_transacao,tid,codigo_venda')
         .in('empresa_id', ids).gte('data_venda', de).lte('data_venda', ate).order('id').range(a, b)),
       // o que o EDI ainda não trouxe (o e-mail do PagBank chega primeiro): recebido_em é a hora do posto
       _rcbTudo((a, b) => sb.from('oct_recebimentos').select('id,empresa_id,origem,forma,bandeira,parcelas,valor,dia,hora,recebido_em')
         .in('empresa_id', ids).in('origem', ['pagbank_email', 'pagbank_edi']).gte('recebido_em', de + 'T00:00:00').lte('recebido_em', ate + 'T23:59:59').order('id').range(a, b)),
     ]);
-    const vistos = new Set(txs.map(t => t.id));
+    // E-MAIL × EDI SEM DUPLICAR (v2, 02/12/2026): a mesma venda chega pelas duas fontes com ids diferentes — o EDI grava
+    // "edi-<codigo_venda>", o e-mail "edi-<codigo_transacao>" (cartão) ou "edi-<tx_id>" (Pix, a tabela não guarda o tx_id).
+    // Casa pelo código; sem código, pelo mesmo posto + dia + forma + valor exato + até 5 min, cada EDI uma vez só.
+    // Só o que sobra (o EDI ainda não trouxe) entra como e-mail. Antes a aba somava a maquininha 2× (Tijuco 01/12: 260 × 130).
+    const _rcbK = c => 'edi-' + String(c || '').replace(/^edi-/i, '').replace(/-/g, '').toUpperCase();
+    const _rcbMin = h => { const m = /^(\d{1,2}):(\d{2})/.exec(String(h || '')); return m ? Number(m[1]) * 60 + Number(m[2]) : null; };
+    const _rcbFx = f => /pix/.test(f) ? 'pix' : /déb|deb/.test(f) ? 'debito' : 'credito';
+    const porCod = new Map(), usados = new Set();
+    txs.forEach(t => [t.id, t.codigo_transacao, t.tid, t.codigo_venda].forEach(c => { if (c) porCod.set(_rcbK(c), t.id); }));
     const out = txs.map(t => {
       const forma = String(t.forma || '').toLowerCase();
       const taxa = Math.round((Number(t.taxa_valor || 0) + Number(t.tarifa_valor || 0)) * 100) / 100;
@@ -114,11 +122,20 @@ async function _rcbFonte(f, ids) {
         liquido: t.valor_liquido != null ? Number(t.valor_liquido) : Number(t.valor_bruto || 0) - taxa,
         previsto: t.data_prevista_pagamento || '', nsu: t.nsu || '', aut: t.codigo_autorizacao || '', maq: t.maquininha || '' };
     });
-    recs.forEach(r => {
-      if (vistos.has(r.id)) return;
+    const semCod = recs.filter(r => { const id = porCod.get(_rcbK(r.id)); if (!id) return true; usados.add(id); return false; });
+    semCod.forEach(r => {
       const n = String(r.forma || '').toLowerCase();
-      const forma = /pix/.test(n) ? 'pix' : /déb|deb/.test(n) ? 'debito' : 'credito';
+      const forma = _rcbFx(n);
       const dia = /^\d{2}\/\d{2}\/\d{4}$/.test(String(r.dia || '')) ? String(r.dia).split('/').reverse().join('-') : String(r.recebido_em || '').slice(0, 10);
+      const hm = _rcbMin(r.hora || String(r.recebido_em || '').slice(11, 16));
+      let par = null, dm = 6;
+      txs.forEach(t => {
+        if (usados.has(t.id) || t.empresa_id !== r.empresa_id || String(t.data_venda || '').slice(0, 10) !== dia) return;
+        if (_rcbFx(String(t.forma || '').toLowerCase()) !== forma || Math.abs(Number(t.valor_bruto || 0) - Number(r.valor || 0)) > 0.005) return;
+        const ht = _rcbMin(t.hora), d = (hm == null || ht == null) ? 99 : Math.abs(ht - hm);
+        if (d < dm) { dm = d; par = t; }
+      });
+      if (par) { usados.add(par.id); return; }
       out.push({ aba: forma === 'pix' ? 'pix' : 'cartao', empresa_id: r.empresa_id, dia, hora: r.hora || String(r.recebido_em || '').slice(11, 16),
         origem: 'e-mail', forma, bandeira: r.bandeira || '', parcelas: Number(r.parcelas || 1), bruto: Number(r.valor || 0), taxa: null,
         liquido: null, previsto: '', nsu: '', aut: '', maq: '' });
