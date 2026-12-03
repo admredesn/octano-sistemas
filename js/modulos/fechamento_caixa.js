@@ -1697,7 +1697,20 @@ async function fcReabrirCaixa(turnoId) {
     const r = await _fcTituloDifRecolher(turnoId, tit);
     if (!r.ok) alert('O caixa foi reaberto, mas o título da falta (' + vTit + ') não saiu do Faturar: ' + r.msg);
   }
+  _fcTurnoNaMemoria(turnoId, { conferido_em: null, conferido_por: null });   // v200: a tela já mostra o caixa reaberto
   fcRecarregar();
+}
+// CAIXA REABERTO/FECHADO JÁ VALE NA TELA (v200) — 03/12/2026, Ronan (balão Diferença de Caixa do Florestal 1240, falta de 7,72
+// do Estevão): "Por que não consigo exluir a falta de caixa?". O 🔓 Reabrir gravava no banco e só então recarregava o período
+// inteiro (31 caixas, ~17 s). Nesse tempo a tela seguia com o caixa FECHADO na memória: o balão Diferença de Caixa aberto ali
+// saía sem o 🗑 Excluir a falta lançada (e já com "Nenhum título foi gerado", porque o título tinha acabado de sair do Faturar)
+// e não se redesenhava depois. No ✅ Fechar caixa era o contrário: a tela seguia "a conferir" com o caixa já fechado. Agora o
+// estado do caixa muda na memória e no desenho assim que o banco confirma; a recarga completa vem em seguida, como antes.
+function _fcTurnoNaMemoria(turnoId, campos) {
+  const t = ((window._fcCache || {}).turnos || []).find(x => x.id === turnoId);
+  if (!t) return;
+  Object.assign(t, campos);
+  try { if (window._fcTurnoAtual === turnoId) fcDetalhe(turnoId); } catch (e) {}
 }
 // tira do Faturar o título livre da falta de um caixa que não está fechado; o registro (responsável, valor) fica,
 // marcado sem título — o ✅ Fechar caixa gera de novo com a falta apurada
@@ -3370,7 +3383,7 @@ async function fcNodeDetalhe(tipo) {
             </div>
             ${!bate ? `<div style="color:#f0c674;font-size:0.76rem;margin-top:6px">⚠ Foi lançada ${fcEsc(aR.tipo || '')} de <b>${fcMoney(aR.valor || 0)}</b>, mas o caixa agora tem
               ${Math.abs(apur) < 0.01 ? '<b>nenhuma diferença</b>' : (apur < 0 ? 'falta' : 'sobra') + ' de <b>' + fcMoney(Math.abs(apur)) + '</b>'}. Lance de novo ou exclua o lançamento.</div>` : ''}
-            ${t.conferido_em ? '' : `<button class="fc-btn2" style="margin-top:8px;border-color:#7f1d1d;color:#fca5a5" onclick="fcDifExcluir()">
+            ${t.conferido_em ? `<div style="color:#8892a0;font-size:0.74rem;margin-top:8px">🔒 Caixa fechado: para excluir ${aR.tipo === 'sobra' ? 'a sobra lançada' : 'a falta lançada'}, clique em <b>🔓 Reabrir caixa</b> e abra este balão de novo.</div>` : `<button class="fc-btn2" style="margin-top:8px;border-color:#7f1d1d;color:#fca5a5" onclick="fcDifExcluir()">
               🗑 Excluir ${aR.tipo === 'sobra' ? 'a sobra lançada' : 'a falta lançada'}${aR.titulo_gerado ? ' (o título sai do Faturar)' : ''}</button>`}
             </div>`;
         })()}
@@ -6312,6 +6325,7 @@ async function _fcConfirmarGravar(turnoId, responsavel, pessoaIdVale) {
     let liv = null;
     try { window._fcContasCache = await _fcContasDoPosto(); liv = await _fcLivroDoTurno(turnoId); }
     catch (e) { liv = { lancadas: [], mantidas: [], aviso: 'Livro financeiro: ' + (e.message || e) }; }
+    _fcTurnoNaMemoria(turnoId, { conferido_em: new Date().toISOString(), conferido_por: (session && session.user && session.user.email) || 'gerente' });   // v200: a tela já mostra o caixa fechado
     alert('✔ Conferência confirmada. ' + resumo
       + (sinc.aviso ? String.fromCharCode(10, 10) + '📄 ' + sinc.aviso
         : pessoaIdVale && dif < 0 && !sinc.titulo
